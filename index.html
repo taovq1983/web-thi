@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Thi trắc nghiệm kiến thức</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="bar" hidden></div>
+<div id="app"><p class="center">Đang tải…</p></div>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script>
+const app = document.getElementById("app");
+const bar = document.getElementById("bar");
+const STORE = "bai-thi";
+let timer = null;
+
+// Lưu tạm trên máy để rớt mạng / tải lại trang không mất bài
+const save = (v) => { try { v ? localStorage.setItem(STORE, JSON.stringify(v)) : localStorage.removeItem(STORE); } catch {} };
+const load = () => { try { return JSON.parse(localStorage.getItem(STORE)); } catch { return null; } };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function rpc(name, args) {
+  const res = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/rpc/${name}`, {
+    method: "POST",
+    headers: {
+      apikey: CONFIG.SUPABASE_KEY,
+      "Content-Type": "application/json",
+      // khoá anon kiểu cũ (bắt đầu bằng eyJ) cần thêm Authorization
+      ...(CONFIG.SUPABASE_KEY.startsWith("eyJ") ? { Authorization: `Bearer ${CONFIG.SUPABASE_KEY}` } : {}),
+    },
+    body: JSON.stringify(args || {}),
+  });
+  if (!res.ok) throw new Error(`Lỗi máy chủ (${res.status})`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+const show = (...nodes) => { app.replaceChildren(h("main", { className: "exam" }, ...nodes)); window.scrollTo(0, 0); };
+let onScroll = null;
+const leaveExam = () => {
+  clearInterval(timer);
+  bar.hidden = true;
+  if (onScroll) window.removeEventListener("scroll", onScroll);
+  document.querySelectorAll("dialog").forEach((d) => d.remove());
+};
+
+async function home() {
+  leaveExam();
+  let exams;
+  try { exams = await rpc("list_open_exams"); }
+  catch {
+    return show(h("div", { className: "card" }, h("p", { className: "error" }, "Không kết nối được máy chủ."),
+      h("button", { onclick: home }, "Thử lại")));
+  }
+  if (!exams.length) return show(h("div", { className: "card" }, "Hiện chưa có kỳ thi nào đang mở."));
+
+  const exam = h("select", {}, exams.map((e) =>
+    h("option", { value: e.id }, `${e.title} (${e.duration_minutes} phút)`)));
+  const code = h("input", { required: true, maxLength: 30, autocomplete: "off" });
+  const name = h("input", { required: true, maxLength: 80, autocomplete: "off" });
+  const access = h("input", { autocomplete: "off" });
+  const accessBox = h("div", {}, h("label", {}, "Mã kỳ thi"), access);
+  const sync = () => { accessBox.hidden = !exams.find((e) => String(e.id) === exam.value).needs_code; };
+  exam.onchange = sync; sync();
+  const msg = h("p", { className: "error" });
+  const btn = h("button", { type: "submit" }, "Bắt đầu thi");
+
+  app.replaceChildren(
+    h("header", { className: "hero" }, h("div", { className: "org" }, CONFIG.ORG_NAME || ""), h("h1", {}, "Thi trắc nghiệm kiến thức")),
+    h("main", { className: "exam" },
+      h("form", {
+        className: "card over",
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          btn.disabled = true; msg.textContent = "";
+          try {
+            const r = await rpc("start_exam", {
+              p_exam: Number(exam.value), p_code: code.value, p_name: name.value, p_access: access.value });
+            if (r.error) { msg.textContent = r.error; btn.disabled = false; return; }
+            const old = load();
+            const state = {
+              ...r,
+              answers: old?.attempt_id === r.attempt_id ? old.answers : {},
+              endsAt: Date.now() + r.seconds_left * 1000,
+            };
+            save(state);
+            doExam(state);
+          } catch {
+            msg.textContent = "Mạng đang chậm, vui lòng bấm lại.";
+            btn.disabled = false;
+          }
+        },
+      },
+        h("label", {}, "Kỳ thi"), exam,
+        h("label", {}, "Mã cán bộ"), code,
+        h("label", {}, "Họ và tên"), name,
+        accessBox, msg, btn),
+      h("p", { className: "muted center" }, "Nhập đúng mã cán bộ và họ tên trong danh sách.")));
+  btn.className = "block";
+}
+
+function doExam(state) {
+  leaveExam();
+  const total = state.questions.length;
+  const count = h("span");
+  const clock = h("span", { className: "clock" });
+  const fill = h("i");
+  let cards = [];
+  const goto = (n) => window.scrollTo({
+    top: cards[n].getBoundingClientRect().top + window.scrollY - bar.offsetHeight - 8, behavior: "smooth" });
+  const dots = state.questions.map((q, n) =>
+    h("button", { type: "button", "aria-label": `Câu ${n + 1}`, onclick: () => goto(n) }, n + 1));
+  const progress = () => {
+    const done = Object.keys(state.answers).length;
+    count.textContent = `Đã làm ${done}/${total} câu`;
+    fill.style.width = `${(done / total) * 100}%`;
+    state.questions.forEach((q, n) => dots[n].classList.toggle("done", q.id in state.answers));
+  };
+  cards = state.questions.map((q, n) =>
+    h("div", { className: "card" },
+      h("div", { className: "pre" }, h("b", {}, `Câu ${n + 1}. `), q.content),
+      q.options.map((o) =>
+        h("label", { className: "opt" },
+          h("input", {
+            type: "radio", name: `q${q.id}`, checked: state.answers[q.id] === o.i,
+            onchange: () => { state.answers[q.id] = o.i; save(state); progress(); },
+          }),
+          h("span", {}, o.t)))));
+
+  const ask = () => {
+    const left = total - Object.keys(state.answers).length;
+    const box = h("dialog", {},
+      h("h2", {}, "Nộp bài?"),
+      h("p", {}, left ? `Còn ${left} câu chưa trả lời. ` : "", "Đã nộp thì không sửa được."),
+      h("div", { className: "row" },
+        h("button", { className: "ghost", onclick: () => box.remove() }, "Làm tiếp"),
+        h("button", { onclick: () => { box.remove(); send(state); } }, "Nộp ngay")));
+    document.body.append(box);
+    box.showModal();
+  };
+
+  show(h("h1", {}, state.title), h("p", { className: "muted" }, `${state.full_name} · ${state.staff_code}`),
+    ...cards, h("button", { className: "block", onclick: ask }, "Nộp bài"));
+
+  bar.replaceChildren(h("div", {},
+    h("div", { className: "head" }, count, clock),
+    h("div", { className: "progress" }, fill),
+    h("div", { className: "nav" }, dots),
+    h("div", { className: "legend" }, h("span", {}, "Đã làm"), h("span", {}, "Chưa làm"))));
+  bar.hidden = false;
+  progress();
+
+  // đánh dấu câu đang xem
+  onScroll = () => {
+    const line = bar.offsetHeight + 40;
+    let now = cards.findIndex((c) => c.getBoundingClientRect().bottom > line);
+    if (window.innerHeight + window.scrollY >= document.body.scrollHeight - 4) now = total - 1;
+    dots.forEach((d, n) => d.classList.toggle("now", n === now));
+  };
+  window.addEventListener("scroll", onScroll, { passive: true });
+  onScroll();
+
+  const tick = () => {
+    const s = Math.max(0, Math.round((state.endsAt - Date.now()) / 1000));
+    clock.textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+    if (s === 0) send(state, true);
+  };
+  timer = setInterval(tick, 500);
+  tick();
+}
+
+let sending = false;
+async function send(state, auto) {
+  if (sending) return;
+  sending = true;
+  leaveExam();
+  state.submitting = true;
+  save(state);
+  const msg = h("p", {}, "Đang nộp bài, vui lòng không đóng trang…");
+  show(h("div", { className: "card center" }, msg));
+
+  // hết giờ thì 200 máy nộp cùng lúc -> rải ra vài giây cho máy chủ đỡ nghẽn
+  if (auto) await sleep(Math.random() * 8000);
+
+  for (let i = 1; ; i++) {
+    try {
+      const r = await rpc("submit_exam", { p_attempt: state.attempt_id, p_answers: state.answers });
+      save(null);
+      sending = false;
+      return show(h("div", { className: "card center" },
+        r.error ? h("p", { className: "error" }, r.error) : [
+          h("div", { className: "tick" }, "✓"),
+          h("h1", {}, "Đã nộp bài thành công"),
+          h("p", { className: "muted" }, `${state.full_name} · ${state.staff_code}`),
+        ],
+        r.ok && r.score !== null ? (r.points != null
+          ? [h("div", { className: "score" }, `${Number(r.points)} điểm`), h("p", {}, `Đúng ${r.score}/${r.total} câu (thang điểm 100)`)]
+          : [h("div", { className: "score" }, `${r.score}/${r.total}`), h("p", {}, "câu trả lời đúng")]) : null,
+        h("button", { className: "ghost block", onclick: home }, "Về trang đầu")));
+    } catch {
+      msg.textContent = `Chưa gửi được, đang thử lại (lần ${i})…`;
+      await sleep(Math.min(2000 * i, 10000) + Math.random() * 2000);
+    }
+  }
+}
+
+(async () => {
+  try {
+    if (!sessionStorage.getItem("visited")) {
+      sessionStorage.setItem("visited", "1");
+      rpc("log_visit").catch(() => {});
+    }
+  } catch {}
+  const s = load();
+  if (s && (s.submitting || Date.now() >= s.endsAt)) return send(s, true);
+  if (s) return doExam(s);
+  home();
+})();
+</script>
+</body>
+</html>
